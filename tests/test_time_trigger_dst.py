@@ -12,7 +12,7 @@ from custom_components.pyscript.decorator_abc import DecoratorManagerStatus
 from custom_components.pyscript.decorators import timing
 from custom_components.pyscript.decorators.timing import TimeTriggerDecorator, TrigTime
 from custom_components.pyscript.function import Function
-from homeassistant.const import SUN_EVENT_SUNSET
+from homeassistant.const import SUN_EVENT_SUNRISE, SUN_EVENT_SUNSET
 from homeassistant.helpers import sun
 from homeassistant.util import dt as dt_util
 
@@ -57,8 +57,6 @@ async def run_time_trigger(
     decorator.dm = SimpleNamespace(  # type: ignore[assignment]  # a stand-in for the manager
         name="dst_test",
         status=DecoratorManagerStatus.RUNNING,
-        # Started a day earlier: a period() that started inside the repeated hour
-        # would wait for its start time to come round again.
         startup_time=startup_time or clock.now() - dt.timedelta(days=1),
     )
 
@@ -238,3 +236,74 @@ async def test_offset_from_now_when_clocks_change(hass, los_angeles, monkeypatch
     """A once() with an offset from now runs one time, after that duration."""
     fired = await run_from(monkeypatch, start, f"once(now + {offset})", 2)
     assert fired == [start + dt.timedelta(hours=float(offset.removesuffix("h")))]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start", [BEFORE_CLOCKS_GO_BACK, BEFORE_CLOCKS_GO_FORWARD])
+async def test_offset_from_sunrise_across_the_change(hass, los_angeles, monkeypatch, start):
+    """A once() 5 hours before sunrise stays 5 hours before it, also if the clocks change in between."""
+    fired = await run_from(monkeypatch, start, "once(sunrise - 5h)", 3)
+    for days, utc in enumerate(fired, 1):
+        date = dt_util.as_local(start).date() + dt.timedelta(days=days)
+        sunrise = sun.get_astral_event_date(hass, SUN_EVENT_SUNRISE, date)
+        assert abs(sunrise - utc - dt.timedelta(hours=5)) < dt.timedelta(seconds=1)
+
+
+@pytest.mark.asyncio
+async def test_offset_into_the_second_of_two_equal_hours(hass, los_angeles, monkeypatch):
+    """A once() with an offset can run in the second 1:00 to 2:00."""
+    fired = await run_from(monkeypatch, BEFORE_CLOCKS_GO_BACK, "once(4:30 - 3h)", 2)
+    assert fired == [
+        dt.datetime(2019, 11, 3, 9, 30, tzinfo=dt.UTC),  # 01:30 PST
+        dt.datetime(2019, 11, 4, 9, 30, tzinfo=dt.UTC),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start", [BEFORE_CLOCKS_GO_BACK, BEFORE_CLOCKS_GO_FORWARD])
+async def test_period_with_an_end_when_clocks_change(hass, los_angeles, monkeypatch, start):
+    """A period() with a start and an end runs at those local times."""
+    fired = await run_from(monkeypatch, start + dt.timedelta(hours=4), "period(13:00, 1 hour, 15:00)", 4)
+    assert local_times(fired) == ["Sun 13:00", "Sun 14:00", "Sun 15:00", "Mon 13:00"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start", [BEFORE_CLOCKS_GO_BACK, BEFORE_CLOCKS_GO_FORWARD])
+@pytest.mark.parametrize("hours", [2, 24])
+async def test_period_from_now_keeps_its_interval(hass, los_angeles, monkeypatch, start, hours):
+    """A period() from now always has the same time between its runs."""
+    fired = await run_from(monkeypatch, start, f"period(now + {hours} hours, {hours} hours)", 15)
+    assert fired == [start + dt.timedelta(hours=hours * i) for i in range(1, 16)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start", [BEFORE_CLOCKS_GO_BACK, BEFORE_CLOCKS_GO_FORWARD])
+async def test_period_from_now_to_an_offset_from_now(hass, los_angeles, monkeypatch, start):
+    """A period() that ends 20 hours from now runs for 20 hours."""
+    fired = await run_from(monkeypatch, start, "period(now + 1h, 1 hour, now + 20h)", 30)
+    assert fired == [start + dt.timedelta(hours=i) for i in range(1, 21)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("minutes", [30, 90])
+async def test_period_started_in_the_hour_that_comes_twice(hass, los_angeles, monkeypatch, minutes):
+    """A period() that starts at either of the two 1:30s runs every 10 minutes."""
+    start = dt.datetime(2019, 11, 3, 8, 0, tzinfo=dt.UTC) + dt.timedelta(minutes=minutes)
+    fired = await run_from(monkeypatch, start, "period(now + 10 min, 10 min)", 10)
+    assert fired == [start + dt.timedelta(minutes=10 * i) for i in range(1, 11)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start", [BEFORE_CLOCKS_GO_BACK, BEFORE_CLOCKS_GO_FORWARD])
+async def test_period_without_a_date_starts_over_every_day(hass, los_angeles, monkeypatch, start):
+    """A daily period() without a date always runs at its local time."""
+    fired = await run_from(monkeypatch, start, "period(18:00, 1 day)", 3)
+    assert local_times(fired) == ["Sat 18:00", "Sun 18:00", "Mon 18:00"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start", [BEFORE_CLOCKS_GO_BACK, BEFORE_CLOCKS_GO_FORWARD])
+async def test_short_period_without_a_date_runs_in_every_hour(hass, los_angeles, monkeypatch, start):
+    """A period() of half an hour also runs in the hour that comes twice, and has no gap in the other."""
+    fired = await run_from(monkeypatch, start, "period(0:00, 30 min)", 100)
+    assert {b - a for a, b in pairwise(fired)} == {dt.timedelta(minutes=30)}

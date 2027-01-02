@@ -103,9 +103,13 @@ class TrigTime:
 
     @classmethod
     async def parse_date_time(
-        cls, date_time_str, day_offset, now, startup_time, *, missing_sun_raises=False
+        cls, date_time_str, day_offset, now, startup_time, *, missing_sun_raises=False, fold=0
     ):
-        """Parse a date time string, returning datetime."""
+        """
+        Parse a date time string, returning naive local datetime, and whether it has a date.
+
+        If the time of day comes twice because the clocks go back, fold says which of the two it is.
+        """
         year = now.year
         month = now.month
         day = now.day
@@ -192,17 +196,18 @@ class TrigTime:
             # "now" means the first time, and only matches if there was no date specification
             #
             hour, mins, sec = 0, 0, 0
-            now = startup_time
+            now, fold = startup_time, startup_time.fold
             dt_str = dt_str[3:]
         else:
             hour, mins, sec = 0, 0, 0
         now += dt.timedelta(seconds=sec + 60 * (mins + 60 * hour))
+        now = now.replace(fold=fold)  # adding a timedelta resets it
         #
         # parse the offset
         #
         dt_str = dt_str.strip()
         if len(dt_str) > 0:
-            now = now + dt.timedelta(seconds=parse_time_offset(dt_str))
+            now = cls.add_duration(now, parse_time_offset(dt_str))
         return now, fixed_date
 
     @classmethod
@@ -254,27 +259,6 @@ class TrigTime:
 
         return result
 
-    @classmethod
-    async def next_yearly(cls, date_time_str, now, startup_time):
-        """Return the next time of a datetime that omits the year, or None if there is none."""
-        # Raises ValueError for a date that no year has, eg: 2/30
-        dt.datetime(2000, *map(int, YEARLESS_DATE_RE.match(date_time_str).groups()))
-
-        # Start with last year, since an offset can move its date into this year. Eight years
-        # is the longest time between two Feb 29.
-        for year in range(now.year - 1, now.year + 9):
-            try:
-                this_t, _ = await cls.parse_date_time(
-                    date_time_str, 0, dt.datetime(year, 1, 1), startup_time, missing_sun_raises=True
-                )
-            except ValueError:
-                # a year without that Feb 29, or without a sunrise or sunset on that date
-                continue
-            if now < this_t or now == this_t == startup_time:
-                return this_t
-        _LOGGER.warning("'%s' has no time in the next years", date_time_str)
-        return None
-
     @staticmethod
     def time_between(start, end):
         """Return the time that really passes between two naive local times, also across a DST change."""
@@ -284,55 +268,126 @@ class TrigTime:
             dt_util.UTC
         )
 
+    @staticmethod
+    def add_duration(start, seconds):
+        """Return the naive local time that many seconds after start, also across a DST change."""
+        #
+        # The result can be in the hour that comes twice; its fold says which of the two it is.
+        #
+        end = dt_util.as_local(start).astimezone(dt_util.UTC) + dt.timedelta(seconds=seconds)
+        return dt_util.as_local(end).replace(tzinfo=None)
+
+    @classmethod
+    def is_next(cls, this_t, now, startup_time):
+        """Check if a time is still ahead. At startup, now counts too."""
+        if this_t <= now and this_t.fold == 0:
+            # Not ahead, even if this_t is a time that was skipped, which runs an hour later
+            return now == this_t == startup_time
+        return cls.time_between(now, this_t) > dt.timedelta(0)
+
+    @classmethod
+    async def next_yearly(cls, date_time_str, now, startup_time):
+        """Return the next time of a datetime that omits the year, or None if there is none."""
+        # Raises ValueError for a date that no year has, eg: 2/30
+        dt.datetime(2000, *map(int, YEARLESS_DATE_RE.match(date_time_str).groups()))
+
+        # Start with last year, since an offset can move its date into this year. Eight years
+        # is the longest time between two Feb 29.
+        for year in range(now.year - 1, now.year + 9):
+            for fold in (0, 1):
+                try:
+                    this_t, _ = await cls.parse_date_time(
+                        date_time_str,
+                        0,
+                        dt.datetime(year, 1, 1),
+                        startup_time,
+                        missing_sun_raises=True,
+                        fold=fold,
+                    )
+                except ValueError:
+                    # a year without that Feb 29, or without a sunrise or sunset on that date
+                    break
+                if cls.is_next(this_t, now, startup_time):
+                    return this_t
+                if this_t <= now:
+                    break
+        _LOGGER.warning("'%s' has no time in the next years", date_time_str)
+        return None
+
     @classmethod
     async def next_once(cls, date_time_str, now, startup_time):
         """Return the next time of a once(), or None if there is none."""
-        zero = dt.timedelta(0)
-        if date_time_str.lower().startswith("now"):
-            #
-            # An offset from now is a duration, so count it in UTC. The result can be in the hour that
-            # comes twice; its fold says which of the two it is.
-            #
-            this_t, _ = await cls.parse_date_time(date_time_str, 0, now, startup_time)
-            startup_utc = dt_util.as_local(startup_time).astimezone(dt_util.UTC)
-            this_t = dt_util.as_local(startup_utc + (this_t - startup_time)).replace(tzinfo=None)
-            startup = now == this_t == startup_time
-            return this_t if startup or cls.time_between(now, this_t) > zero else None
+        if YEARLESS_DATE_RE.match(date_time_str):
+            return await cls.next_yearly(date_time_str, now, startup_time)
 
-        after = now
-        while True:
-            if YEARLESS_DATE_RE.match(date_time_str):
-                this_t, fixed_date = await cls.next_yearly(date_time_str, after, startup_time), True
-            else:
-                this_t, fixed_date = await cls.parse_date_time(date_time_str, 0, after, startup_time)
-                if this_t != startup_time:
-                    #
-                    # Estimate which day has the next time, counted from today (-1 is yesterday). Sunrise
-                    # and sunset aren't exactly 24 hours apart, so that can be a day off. Check the day
-                    # before and after it too, and use the first time that's after (won't make a
-                    # difference if spec has a date or weekday).
-                    #
-                    day = (after - this_t).days + 1
-                    for day_offset in (day - 1, day, day + 1):
-                        this_t, _ = await cls.parse_date_time(date_time_str, day_offset, after, startup_time)
-                        if this_t > after:
-                            break
-            if this_t is None or after == this_t == startup_time:
+        this_t, fixed_date = await cls.parse_date_time(date_time_str, 0, now, startup_time)
+        if fixed_date:
+            if now < this_t and not cls.is_next(this_t, now, startup_time):
+                #
+                # The clocks went back, and this_t already came the first time. The second time is the
+                # only one left.
+                #
+                this_t, _ = await cls.parse_date_time(date_time_str, 0, now, startup_time, fold=1)
+            return this_t if cls.is_next(this_t, now, startup_time) else None
+
+        #
+        # Estimate which day has the next time, counted from today (-1 is yesterday). Sunrise and sunset
+        # aren't exactly 24 hours apart, so that can be a day off. Check the day before and after it too,
+        # and use the first time that's after now. Without a date, once() only uses the first of two equal
+        # times, like cron().
+        #
+        day = (now - this_t).days + 1
+        for day_offset in (day - 1, day, day + 1):
+            this_t, _ = await cls.parse_date_time(date_time_str, day_offset, now, startup_time)
+            if cls.is_next(this_t, now, startup_time):
                 return this_t
-            if this_t <= after:
-                return None
-            if cls.time_between(now, this_t) > zero:
+        return None
+
+    @classmethod
+    async def next_period(cls, start_str, period, end_str, now, startup_time):
+        """Return the next time of a period(), or None if there is none."""
+
+        def next_run(start):
+            """Return the first run after now, and how many seconds after start it is."""
+            if cls.is_next(start, now, startup_time):
+                return start, 0
+            secs = period * (1.0 + math.floor(cls.time_between(start, now).total_seconds() / period))
+            return cls.add_duration(start, secs), secs
+
+        start, fixed_date_start = await cls.parse_date_time(start_str, 0, now, startup_time)
+        if end_str is None:
+            this_t, secs = next_run(start)
+            days = math.floor(secs / (24 * 60 * 60))
+            if fixed_date_start or days == 0:
                 return this_t
             #
-            # The clocks went back, and now is in the hour that comes twice. this_t already came the
-            # first time. With a date, the second time is the only one left, so use that.
+            # Without a date, a period() starts over every day. On a day with 23 or 25 hours, a run that's
+            # a whole number of days after start isn't at the start time of its day, so use that instead.
+            # A short period still runs in the extra hour.
             #
-            if fixed_date:
-                return this_t.replace(fold=1)
-            #
-            # Without a date, once() only uses the first one, like cron(). So look for the next one after it.
-            #
-            after = this_t + dt.timedelta(microseconds=1)
+            restart, _ = await cls.parse_date_time(start_str, days, now, startup_time)
+            if (
+                dt_util.as_local(start).utcoffset() != dt_util.as_local(restart).utcoffset()
+                and cls.time_between(this_t, restart).total_seconds() < period
+                and cls.is_next(restart, now, startup_time)
+            ):
+                return restart
+            return this_t
+
+        end, fixed_date_end = await cls.parse_date_time(end_str, 0, now, startup_time)
+        if not fixed_date_start and not fixed_date_end:
+            end_offset = 1 if end < start else 0
+            day_dither = [-1, 0, 1]
+        else:
+            end_offset = 0
+            day_dither = [0]
+        for day in day_dither:
+            start, _ = await cls.parse_date_time(start_str, day, now, startup_time)
+            end, _ = await cls.parse_date_time(end_str, day + end_offset, now, startup_time)
+            this_t, _ = next_run(start)
+            if cls.time_between(this_t, end) >= dt.timedelta(0):
+                return this_t
+        return None
 
     @classmethod
     async def timer_trigger_next(cls, time_spec, now, startup_time):
@@ -368,7 +423,7 @@ class TrigTime:
                     val = cron_iter.get_next()
                     delta = cls.time_between(now, val)
 
-                if next_time is None or val < next_time:
+                if next_time is None or now + delta < next_time_adj:
                     next_time = val
                     next_time_adj = now + delta
 
@@ -377,52 +432,27 @@ class TrigTime:
                 # once(...): match1[1] is the date and time in the parentheses
                 #
                 this_t = await cls.next_once(match1[1].strip(), now, startup_time)
-                if this_t is not None and (next_time is None or this_t < next_time):
-                    next_time = this_t
-                    next_time_adj = now + cls.time_between(now, this_t)
+                if this_t is not None:
+                    this_t_adj = now + cls.time_between(now, this_t)
+                    if next_time is None or this_t_adj < next_time_adj:
+                        next_time, next_time_adj = this_t, this_t_adj
 
             elif len(match2) == 5:
                 #
                 # period(...): match2[1], [2] and [3] are the start, the interval and the optional end
                 #
                 start_str, period_str = match2[1].strip(), match2[2].strip()
-                start, fixed_date_start = await cls.parse_date_time(start_str, 0, now, startup_time)
                 period = parse_time_offset(period_str)
                 if period <= 0:
                     _LOGGER.error("Invalid non-positive period %s in period(): %s", period, time_spec)
                     continue
 
-                if match2[3] is None:
-                    startup = now == start and now == startup_time
-                    if (now < start or startup) and (next_time is None or start < next_time):
-                        next_time_adj = next_time = start
-                    if now >= start and not startup:
-                        secs = period * (1.0 + math.floor((now - start).total_seconds() / period))
-                        this_t = start + dt.timedelta(seconds=secs)
-                        if now < this_t and (next_time is None or this_t < next_time):
-                            next_time_adj = next_time = this_t
-                    continue
-                end_str = match2[3].strip()
-                end, fixed_date_end = await cls.parse_date_time(end_str, 0, now, startup_time)
-                if not fixed_date_start and not fixed_date_end:
-                    end_offset = 1 if end < start else 0
-                    day_dither = [-1, 0, 1]
-                else:
-                    end_offset = 0
-                    day_dither = [0]
-                for day in day_dither:
-                    start, _ = await cls.parse_date_time(start_str, day, now, startup_time)
-                    end, _ = await cls.parse_date_time(end_str, day + end_offset, now, startup_time)
-                    if (now < start or (now == start and now == startup_time)) and start <= end:
-                        if next_time is None or start < next_time:
-                            next_time_adj = next_time = start
-                        break
-                    secs = period * (1.0 + math.floor((now - start).total_seconds() / period))
-                    this_t = start + dt.timedelta(seconds=secs)
-                    if start <= this_t <= end:
-                        if next_time is None or this_t < next_time:
-                            next_time_adj = next_time = this_t
-                        break
+                end_str = None if match2[3] is None else match2[3].strip()
+                this_t = await cls.next_period(start_str, period, end_str, now, startup_time)
+                if this_t is not None:
+                    this_t_adj = now + cls.time_between(now, this_t)
+                    if next_time is None or this_t_adj < next_time_adj:
+                        next_time, next_time_adj = this_t, this_t_adj
 
             else:
                 _LOGGER.warning("Can't parse %s in time_trigger check", spec)

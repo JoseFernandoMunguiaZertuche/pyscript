@@ -340,21 +340,23 @@ timerTriggerNextTests = [
     [
         ["period(11/3 0:01, 1 hr)"],
         [
+            # the clocks go back at 2:00, so 1:01 comes twice
             dt(2019, 11, 3, 0, 1, 0, 0),
+            dt(2019, 11, 3, 1, 1, 0, 0),
             dt(2019, 11, 3, 1, 1, 0, 0),
             dt(2019, 11, 3, 2, 1, 0, 0),
             dt(2019, 11, 3, 3, 1, 0, 0),
-            dt(2019, 11, 3, 4, 1, 0, 0),
         ],
     ],
     [
         ["period(11/3 0:01, 1 day)"],
         [
+            # always 24 hours apart
             dt(2019, 11, 3, 0, 1, 0, 0),
-            dt(2019, 11, 4, 0, 1, 0, 0),
-            dt(2019, 11, 5, 0, 1, 0, 0),
-            dt(2019, 11, 6, 0, 1, 0, 0),
-            dt(2019, 11, 7, 0, 1, 0, 0),
+            dt(2019, 11, 3, 23, 1, 0, 0),
+            dt(2019, 11, 4, 23, 1, 0, 0),
+            dt(2019, 11, 5, 23, 1, 0, 0),
+            dt(2019, 11, 6, 23, 1, 0, 0),
         ],
     ],
     [
@@ -538,7 +540,7 @@ async def test_timer_trigger_next(hass):
             assert t_next == expect
             if t_next is None:
                 break
-            now = t_next + timedelta(microseconds=1)
+            now = (t_next + timedelta(microseconds=1)).replace(fold=t_next.fold)
     await Function.waiter_sync()
     await Function.waiter_stop()
     await Function.reaper_stop()

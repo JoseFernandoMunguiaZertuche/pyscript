@@ -831,9 +831,10 @@ completes.
 
 Note that ``period`` and ``cron`` behave differently as daylight savings changes occur.  The
 ``datetime`` values are always in local time.  The ``interval`` in the ``period()`` trigger is
-always the same duration, even when it crosses a daylight saving time change.  For example, if
-the starting time is 6:00pm on some day in summer, and the interval is 1 day, the triggers will
-occur at 6:00pm in summer and 5:00pm in winter; they are always exactly 24 hours apart.  In
+always the same duration, even when it crosses a daylight saving time change.  For example,
+``period(2026/7/1 18:00, 1 day)`` triggers at 6:00pm in summer and 5:00pm in winter; the triggers are
+always exactly 24 hours apart.  If the start has no date, the period starts over every day at the local
+time of its start, so ``period(18:00, 1 day)`` always triggers at 6:00pm.  In
 contrast, if ``cron()`` specifies a daily trigger at a specific time of day, the interval between
 triggers will be 23 or 25 hours when it crosses a daylight saving time change, so that the trigger
 continues to be at the specific time of day according to the ``cron()`` specification.  For example,
@@ -841,8 +842,10 @@ if the ``cron()`` specification is ``"0 18 * * *"`` (6:00pm every day), the trig
 6:00pm every day, even when the time changes from summer to winter or vice versa.
 
 ``once()`` with a time of day does the same as ``cron()``: ``once(18:00)`` triggers at 6:00pm local
-time every day.  An offset from ``now`` is always the same duration, so ``once(now + 20h)`` triggers 20
-hours after startup, even when the time changes in between.  If ``once()`` has a date, and its
+time every day.  An offset is always the same duration, even when the time changes in between, and a day
+in an offset is always 24 hours.  So ``once(now + 20h)`` triggers 20 hours after startup,
+``once(sunrise - 5h)`` triggers 5 hours before sunrise, and ``once(sun 12:00 - 1 day)`` triggers at
+11:00am or 1:00pm on Saturday if the time changes before Sunday noon.  If ``once()`` has a date, and its
 time comes twice that day, it uses the first one.  A trigger that is set after the clocks went back,
 when the first one has passed, uses the second one.
 
